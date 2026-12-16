@@ -1,0 +1,97 @@
+###############################################################################
+#  Copyright (c) 2014-2026 libbitcoin developers (see COPYING).
+#
+###############################################################################
+
+name: Publish
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+
+  publish:
+    runs-on: ubuntu-latest
+
+    env:
+      REPOSITORIES: "libbitcoin-system libbitcoin-server libbitcoin-explorer"
+
+    steps:
+      - name: Checkout tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: 'tap'
+
+      - name: Download formulae
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          mkdir -p packages
+          for REPOSITORY in ${REPOSITORIES}; do
+            FORMULA="${REPOSITORY}.rb"
+            TAG=$(gh api --paginate "repos/${OWNER}/${REPOSITORY}/releases?per_page=100" --jq "
+              .[] | select((.draft or .prerelease) | not)
+                  | select(any(.assets[]; .name == \"packages-sha256.txt\"))
+                  | select(any(.assets[]; .name == \"${FORMULA}\"))
+                  | [.published_at, .tag_name] | @tsv" | sort | tail -n 1 | cut -f 2)
+
+            if [ -z "${TAG}" ]; then
+              echo "::notice::${OWNER}/${REPOSITORY} has no packaged release."
+              continue
+            fi
+
+            DIRECTORY="packages/${REPOSITORY}"
+            gh release download "${TAG}" --repo "${OWNER}/${REPOSITORY}" --dir "${DIRECTORY}" \
+              --pattern "${FORMULA}" --pattern packages-sha256.txt
+
+            pushd "${DIRECTORY}" > /dev/null
+            if ! awk -v file="${FORMULA}" '$2 == file { found = 1 } END { exit !found }' packages-sha256.txt; then
+              echo "::error::${REPOSITORY} ${TAG} has no checksum for ${FORMULA}."
+              exit 1
+            fi
+            sha256sum --check --ignore-missing --strict packages-sha256.txt
+            ruby -c "${FORMULA}"
+            popd > /dev/null
+
+            echo "${REPOSITORY} ${TAG#v}" >> packages/releases
+          done
+
+          if [ ! -s packages/releases ]; then
+            echo "::error::No repository has a packaged release."
+            exit 1
+          fi
+          cat packages/releases
+
+      - name: Commit formulae
+        shell: bash
+        working-directory: tap
+        run: |
+          mkdir -p Formula
+          CHANGED=()
+          while read -r REPOSITORY VERSION; do
+            cp "../packages/${REPOSITORY}/${REPOSITORY}.rb" Formula/
+            git add "Formula/${REPOSITORY}.rb"
+            if ! git diff --cached --quiet -- "Formula/${REPOSITORY}.rb"; then
+              CHANGED+=("${REPOSITORY} ${VERSION}")
+            fi
+          done < ../packages/releases
+
+          if [ "${#CHANGED[@]}" -eq 0 ]; then
+            echo "The tap already has these formulae."
+            exit 0
+          fi
+
+          MESSAGE=$(printf '%s\n' "${CHANGED[@]}" | paste -sd ',' | sed -e 's/,/, /g' -e 's/$/./')
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "${MESSAGE}"
+          git push
